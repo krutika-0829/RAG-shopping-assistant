@@ -22,7 +22,8 @@ services:
       - .env
     restart: unless-stopped
     volumes:
-      - ./apps/api/src:/app/apps/api/src    
+      - ./apps/api/src:/app/apps/api/src  
+      - ./models:/app/models  
 
 
   qdrant:

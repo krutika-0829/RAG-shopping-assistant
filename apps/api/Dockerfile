@@ -25,8 +25,13 @@ ENV PYTHONPATH="/app/apps/api/src:$PYTHONPATH"
 
 # Create non-root user and set permissions
 RUN addgroup --system app && \
-    adduser --system --ingroup app app && \
+    adduser --system --ingroup app --home /app app && \
+    mkdir -p /app/cache && \
     chown -R app:app /app
+
+
+ENV HF_HOME=/app/cache
+ENV SENTENCE_TRANSFORMERS_HOME=/app/cache
 
 # Switch to non-root user
 USER app

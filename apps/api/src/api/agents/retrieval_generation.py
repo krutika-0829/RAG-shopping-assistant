@@ -1,8 +1,26 @@
 from qdrant_client import QdrantClient
-from groq import Groq
-import os 
-from google import genai 
+from fastembed import TextEmbedding
 from langsmith import traceable, get_current_run_tree
+from pydantic import BaseModel,Field
+import instructor
+import groq
+import numpy as np 
+from qdrant_client.models import Filter,MatchValue,FieldCondition,Document,Prefetch,FusionQuery
+from api.agents.utils.prompt_management import prompt_template_config
+
+
+
+
+class RAGUsedContext(BaseModel):
+    id: str = Field(description="The ID of the item used to answer the question.")
+    description: str|None = Field(description="Short description of the item used to answer the question.")
+
+
+class RAGGenerationResonse(BaseModel):
+    answer: str = Field(description="The answer to the question")
+    references: list[RAGUsedContext] = Field(description="List of items used to answer the question with id and description.")
+
+
 
 
 # this function creates embeddidngs 
@@ -11,37 +29,50 @@ from langsmith import traceable, get_current_run_tree
         run_type='embedding',
         metadata={'ls_provider':'google','ls_model_name':'gemini-embedding-2'}
     )
-def create_embeddings(model,content):
-    client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-    result = client.models.embed_content(
-        model=model,
-        contents=content
-    )
-    embedding = result.embeddings[0].values
+def create_embeddings(model,query):
+    embeddings_generator = model.embed([query])
+    embeddings_list = list(embeddings_generator)
 
+    
     #we can also add metadat inside running function this will give us token usage info
-    token_count = client.models.count_tokens(model=model,contents=content)
+    # token_count = client.models.count_tokens(model=model,contents=content)
 
-    current_run=get_current_run_tree()
-    if current_run:
-        current_run.metadata['usage_metadata'] = {
-            "input_tokens": token_count.total_tokens
+    # current_run=get_current_run_tree()
+    # if current_run:
+    #     current_run.metadata['usage_metadata'] = {
+    #         "input_tokens": token_count.total_tokens
        
-        }
+    #     }
+    return embeddings_list[0]
 
-
-   
-    return embedding
 
 
 # this function performs the vector serach and return top k points
 @traceable(name='Retrieve data',run_type='retriever')
-def retrieve_data(query_embedding, qdrant_client, k):
+def retrieve_data(query_embedding,query, qdrant_client, k):
+   
    
    results = qdrant_client.query_points(
-      collection_name="Amazon-itmes-collections",
-      query=query_embedding,
+      collection_name="Amazon-items-collection-02-hybrid-search",
+      prefetch = [
+         Prefetch(
+            query=query_embedding,
+            using="BAAI-bge-small-en-v1.5",
+            limit=20
+         ),
+         Prefetch(
+            query=Document(
+            text=query,
+            model="qdrant/bm25"
+            ),
+            using='bm25',
+            limit=20
+         )
+      ],
+      query=FusionQuery(fusion='rrf'),
       limit=k,
+
+  
    ) 
 
    retrieved_context_ids = []
@@ -63,6 +94,8 @@ def retrieve_data(query_embedding, qdrant_client, k):
    "similarity_scores" : similarity_scores
 }
 
+
+
 @traceable(name='Format Retrived Context',run_type='prompt')
 def process_context(context):
     formatted_context = ""
@@ -76,24 +109,16 @@ def process_context(context):
 
     return formatted_context
 
+
+
 @traceable(name='Build Prompt',run_type='prompt')
 def build_prompt(preprocessed_context,question):
-    prompt = f"""
-You are a shopping assistant that can asnwer questions about the products in stock.
-Your will be given a question and list of context.
-
-Instructions:
-- You need to answer the question based on the provided context only.
-
-Context:
-{preprocessed_context}
-
-Question:
-{question}
-
-"""
+    template = prompt_template_config(r"/app/apps/api/src/api/agents/prompts/retrieval-genreation.yaml", "retrieval-generation")
+    prompt = template.render(preprocessed_context=preprocessed_context,question=question)
 
     return prompt 
+
+
 
 @traceable(
         name='Generate Answer',
@@ -101,35 +126,41 @@ Question:
         metadata={'ls_provider':'groq','ls_model_name':'openai/gpt-oss-120b'}
     )
 def generate_answer(prompt):
-    client = Groq(api_key=os.getenv("GROQ_API_KEY"))
-    response = client.chat.completions.create(
+    instructor_client = instructor.from_groq(groq.Groq()) 
+    response, raw_response = instructor_client.chat.completions.create_with_completion(
     model='openai/gpt-oss-120b',
     messages=[{'role':'system','content':prompt}],
-    reasoning_effort='low'
+    reasoning_effort='low',
+    response_model=RAGGenerationResonse,
+    max_retries=5
     ) 
 
     current_run =  get_current_run_tree()
 
     if current_run:
         current_run.metadata["usage_metadata"]={
-            "input_token": response.usage.prompt_tokens,
-            "output_tokens": response.usage.completion_tokens,
-            "total_tokens": response.usage.total_tokens
+            "input_token": raw_response.usage.prompt_tokens,
+            "output_tokens": raw_response.usage.completion_tokens,
+            "total_tokens": raw_response.usage.total_tokens
         }
 
-    return response.choices[0].message.content
+    return response
+
+
 
 @traceable(name='Rag Pipeline')
-def rag_pipeline(query,qdrant_client):
-    embeddings = create_embeddings(model="gemini-embedding-2",content=query)
+def rag_pipeline(query,qdrant_client,k):
+    model = TextEmbedding()
+    embeddings = create_embeddings(model,query)
    
-    retrieved_context = retrieve_data(embeddings, qdrant_client,5)
+    retrieved_context = retrieve_data(embeddings,query ,qdrant_client,k)
     preprocessed_context = process_context(retrieved_context)
     prompt = build_prompt(preprocessed_context,query)
     answer = generate_answer(prompt)
 
     final_result = {
-        "answer": answer,
+        "answer": answer.answer,
+        "references": answer.references,
         "question": query,
         "retrieved_context_ids": retrieved_context["retrieved_context_ids"],
         "retrieved_context": retrieved_context["retrieved_context"],
@@ -141,4 +172,45 @@ def rag_pipeline(query,qdrant_client):
 
 
 
+def rag_pipeline_wrapper(query,k=5):
+    qdrant_client = QdrantClient(url='http://qdrant:6333')
+
+    result = rag_pipeline(query ,qdrant_client, k)
+    used_context = []
+    dummy_vector = np.zeros(384).tolist()
+
+    for item in result.get('references',[]):
+        payload = qdrant_client.query_points(
+            collection_name="Amazon-items-collection-02-hybrid-search",
+            query=dummy_vector,
+            limit=1,
+            using="BAAI-bge-small-en-v1.5",
+            with_payload=True,
+            query_filter=Filter(
+                must=[
+                    FieldCondition(
+                        key='parent_asin',
+                        match=MatchValue(value=item.id)
+                    )
+                ]
+            )
+        ).points[0].payload
+        image_url=payload.get("image")
+        price=payload.get('price')
+        description=item.description or payload.get("description") or "Description unavailable"
+        if image_url:
+            used_context.append({
+             "image_url": image_url,
+             "price": price,
+             "description": description
+        })
+
+    return{
+        'answer': result['answer'],
+        'used_context': used_context
+    } 
+
+
     
+
+
